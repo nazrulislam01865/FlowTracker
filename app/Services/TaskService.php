@@ -523,7 +523,26 @@ class TaskService
             return;
         }
 
-        app(ArtworkTrackingPdfService::class)->generate($task->job()->firstOrFail(), $task, $actor);
+        try {
+            // CDR/Office conversion and PDF rasterization can exceed PHP's
+            // normal 30-second request limit. Apply the longer window only to
+            // this explicit artwork-confirmation action.
+            $executionLimit = (int) ini_get('max_execution_time');
+            if ($executionLimit > 0 && $executionLimit < 300 && function_exists('set_time_limit')) {
+                @set_time_limit(300);
+            }
+            // Keep confirmation atomic: without the required PDF, the task must
+            // not be marked complete or advance the Order to its next stage.
+            app(ArtworkTrackingPdfService::class)->generate($task->job()->firstOrFail(), $task, $actor);
+        } catch (\Throwable $exception) {
+            // Missing CDR/PDF converters, unreadable artwork or storage failures
+            // must not become an opaque HTTP 500 in the Livewire review modal.
+            // Log the original exception; Laravel's transaction still rolls back.
+            report($exception);
+            throw ValidationException::withMessages([
+                'orderWorkflowActionArtwork' => 'The artwork could not be confirmed because its tracking PDF could not be generated. Check that the server can convert this artwork (CDR requires LibreOffice Draw; PDF requires Poppler), or upload a PDF export and retry. The artwork remains unconfirmed.',
+            ]);
+        }
     }
 
     public function addChecklistItem(Task $task, string $label, User $actor): FlowTaskChecklistItem

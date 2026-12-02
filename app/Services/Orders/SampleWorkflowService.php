@@ -2,10 +2,12 @@
 
 namespace App\Services\Orders;
 
+use App\Models\Document;
 use App\Models\FlowJob;
 use App\Models\SupplierTaskAssignment;
 use App\Models\Task;
 use App\Models\User;
+use App\Support\SampleAttachment;
 use App\Services\SupplierBridge\QueueChangedOrder;
 use App\Services\SupplierBridge\SupplierDefaultTaskAssigner;
 use Illuminate\Validation\ValidationException;
@@ -36,7 +38,7 @@ final class SampleWorkflowService
     public static function presentation(Task $task): array
     {
         return match (self::state($task)) {
-            'request' => ['title' => 'Inform supplier to prepare sample', 'description' => 'Choose physical shipment or images by email', 'action' => 'Request sample', 'status' => 'Ready'],
+            'request' => ['title' => 'Inform supplier to prepare sample', 'description' => 'Choose physical shipment or files by email', 'action' => 'Request sample', 'status' => 'Ready'],
             'supplier_prepare' => ['title' => 'Supplier preparing sample', 'description' => 'Request sent to supplier', 'action' => 'View request', 'status' => 'Waiting for Supplier'],
             'flow_receive' => ['title' => 'Confirm sample received', 'description' => 'Supplier confirmed preparation · Record receipt in Main ERP', 'action' => 'Confirm sample received', 'status' => 'Ready'],
             'flow_decision' => ['title' => 'Sample approval / revision', 'description' => 'Record the client sample decision', 'action' => 'Record sample decision', 'status' => 'Waiting for Client'],
@@ -50,7 +52,7 @@ final class SampleWorkflowService
     {
         $kind = ($sample['kind'] ?? '') === 'physical' ? 'physical' : 'images';
         return match (self::state($task)) {
-            'supplier_prepare' => ['title' => $kind === 'physical' ? 'Prepare physical sample' : 'Send sample images by email', 'description' => $sample['request_notes'] ?? '', 'status' => 'Ready'],
+            'supplier_prepare' => ['title' => $kind === 'physical' ? 'Prepare physical sample' : 'Send sample files by email', 'description' => $sample['request_notes'] ?? '', 'status' => 'Ready'],
             'flow_receive' => ['title' => 'Sample prepared', 'description' => 'Awaiting FlowTracker confirmation of physical sample receipt', 'status' => 'Awaiting Main ERP'],
             'flow_decision' => ['title' => 'Waiting for sample decision', 'description' => 'Awaiting sample approval or revision in FlowTracker', 'status' => 'Awaiting Approval'],
             'supplier_revision' => ['title' => 'Revise sample', 'description' => 'FlowTracker requested a new sample version', 'status' => 'Revision required'],
@@ -67,28 +69,41 @@ final class SampleWorkflowService
         if ((int) ($meta['task_id'] ?? 0) !== (int) $task->id) $meta = [];
         return array_merge([
             'kind' => '', 'request_notes' => '', 'supplier_note' => '', 'email_to' => '',
-            'image_name' => '', 'received_on' => '', 'receipt_note' => '', 'review_note' => '',
+            'image_name' => '', 'image_document_id' => null, 'received_on' => '', 'receipt_note' => '', 'review_note' => '',
             'revisions' => 0, 'shipping' => null, 'cycle' => 0,
         ], $meta, ['transition_state' => (string) ($meta['state'] ?? ''), 'state' => self::state($task)]);
     }
 
-    /** Read only when a user opens the sample activity dialog (never per task row). */
-    public function history(FlowJob $job, Task $task): array
+    /** Resolve the submitted attachment from the modal's already-loaded Order documents. */
+    public static function reviewImage(FlowJob $job, Task $task, array $sample): ?Document
     {
-        return $job->activities()->where('event', self::EVENT)->latest('id')->limit(30)
-            ->get(['description', 'created_at', 'meta'])
-            ->filter(fn ($activity) => (int) data_get($activity->meta, 'task_id', 0) === (int) $task->id)
-            ->map(function ($activity): array {
-                $state = (string) data_get($activity->meta, 'state', '');
-                $actor = $state === 'flow_receive'
-                    || ($state === 'flow_decision' && filled(data_get($activity->meta, 'image_name')))
-                    ? 'Supplier' : 'FlowTracker';
-                return [
-                    'description' => (string) $activity->description,
-                    'at' => $activity->created_at?->format('M j, Y g:i A') ?: '',
-                    'actor' => $actor,
-                ];
-            })->values()->all();
+        $name = (string) ($sample['image_name'] ?? '');
+        if (($sample['kind'] ?? '') !== 'images' || ($sample['state'] ?? '') !== 'flow_decision'
+            || $name === '' || ! $job->relationLoaded('documents') || (int) $task->flow_job_id !== (int) $job->id) {
+            return null;
+        }
+
+        $documentId = (int) ($sample['image_document_id'] ?? 0);
+        $latest = null;
+        foreach ($job->getRelation('documents') as $document) {
+            if ((int) $document->flow_job_id !== (int) $job->id || (int) $document->task_id !== (int) $task->id
+                || (string) $document->name !== $name
+                || ! SampleAttachment::matches((string) pathinfo($document->name, PATHINFO_EXTENSION), (string) $document->mime_type)) {
+                continue;
+            }
+            if ($documentId > 0) {
+                if ((int) $document->id === $documentId) return $document;
+                continue;
+            }
+            // Older submissions only recorded the original filename. Use the
+            // newest matching supplier-uploaded attachment, not unrelated files.
+            if (str_starts_with((string) $document->note, 'Uploaded from Supplier Portal by ')
+                && ($latest === null || (int) $document->id > (int) $latest->id)) {
+                $latest = $document;
+            }
+        }
+
+        return $latest;
     }
 
     /** Mutate only from the canonical task/order-locked action, never from Blade or browser state. */
@@ -110,11 +125,12 @@ final class SampleWorkflowService
                 $recipient = $text('email_to', 255);
                 $must((bool) filter_var($recipient, FILTER_VALIDATE_EMAIL), 'email_to', 'Enter a valid email recipient.');
                 $fileName = $text('image_name', 255);
-                $must($fileName !== '', 'files', 'Choose a sample image to send.');
+                $must($fileName !== '', 'files', 'Choose a sample attachment to send.');
                 $next['email_to'] = $recipient;
                 $next['image_name'] = $fileName;
+                $next['image_document_id'] = (int) ($payload['image_document_id'] ?? 0) ?: null;
                 $nextState = 'flow_decision';
-                $description = 'Supplier recorded sample image email to '.$recipient.'.';
+                $description = 'Supplier recorded sample attachment email to '.$recipient.'.';
             } else {
                 $nextState = 'flow_receive';
                 $description = 'Supplier confirmed physical sample preparation.';
@@ -144,7 +160,7 @@ final class SampleWorkflowService
                 $next['request_notes'] = $text('sample_instructions', 1200);
                 $next['cycle'] = (int) $before['cycle'] + 1;
                 $nextState = 'supplier_prepare';
-                $description = 'FlowTracker requested '.($kind === 'physical' ? 'a physical sample.' : 'sample images by email.');
+                $description = 'FlowTracker requested '.($kind === 'physical' ? 'a physical sample.' : 'sample files by email.');
             } elseif ($decision === 'sample_received') {
                 $date = $text('received_on', 10);
                 $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
@@ -162,6 +178,7 @@ final class SampleWorkflowService
                 $next['receipt_note'] = '';
                 $next['shipping'] = null;
                 $next['image_name'] = '';
+                $next['image_document_id'] = null;
                 $nextState = 'supplier_revision';
                 $description = 'FlowTracker requested sample revision: '.$note;
             } elseif ($decision === 'sample_approved') {

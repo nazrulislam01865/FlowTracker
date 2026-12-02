@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Support\SampleAttachment;
 use Illuminate\Http\UploadedFile;
 use RuntimeException;
 use Symfony\Component\Process\Process;
@@ -39,7 +40,8 @@ class UploadSecurityService
         abort_if($size > $maxBytes, 422, 'The uploaded file exceeds the secure storage limit.');
 
         $extension = strtolower((string) pathinfo($originalName, PATHINFO_EXTENSION));
-        abort_if($extension === '' || ! in_array($extension, self::ALLOWED_EXTENSIONS, true), 422, 'Unsupported business document type.');
+        abort_if($extension === '' || (! in_array($extension, self::ALLOWED_EXTENSIONS, true)
+            && ! isset(SampleAttachment::IMAGE_MIMES[$extension])), 422, 'Unsupported business document type.');
         abort_if(in_array($extension, self::BLOCKED_EXTENSIONS, true), 422, 'Executable or script files are not allowed.');
 
         $detectedMime = $this->detectMime($absolutePath, $reportedMime);
@@ -128,6 +130,11 @@ class UploadSecurityService
                 'png' => str_starts_with($prefix, "\x89PNG\r\n\x1A\n"),
                 'gif' => str_starts_with($prefix, 'GIF87a') || str_starts_with($prefix, 'GIF89a'),
                 'webp' => str_starts_with($prefix, 'RIFF') && substr($prefix, 8, 4) === 'WEBP',
+                'jpe', 'jfif' => str_starts_with($prefix, "\xFF\xD8\xFF"),
+                'bmp' => str_starts_with($prefix, 'BM') && SampleAttachment::matches($extension, $mime),
+                'tif', 'tiff' => (str_starts_with($prefix, "II\x2A\x00") || str_starts_with($prefix, "MM\x00\x2A")
+                    || str_starts_with($prefix, "II\x2B\x00") || str_starts_with($prefix, "MM\x00\x2B")) && SampleAttachment::matches($extension, $mime),
+                'avif', 'heic', 'heif' => substr($prefix, 4, 4) === 'ftyp' && SampleAttachment::matches($extension, $mime),
                 'zip', 'docx', 'xlsx' => str_starts_with($prefix, "PK\x03\x04") || str_starts_with($prefix, "PK\x05\x06") || str_starts_with($prefix, "PK\x07\x08"),
                 default => true,
             };

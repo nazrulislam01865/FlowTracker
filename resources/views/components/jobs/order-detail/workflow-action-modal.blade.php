@@ -303,6 +303,9 @@
         </header>
 
         <div class="ft-order-task-document-modal-body ft-prototype-action-body">
+            @if($variant === 'artwork_review')
+                @error('orderWorkflowActionArtwork')<p class="validation-error" role="alert">{{ $message }}</p>@enderror
+            @endif
             @if($step === 'sample')
                 <div class="ft-prototype-choice-grid">
                     <button type="button" wire:click="submitOrderWorkflowAction('sample_no')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">
@@ -337,8 +340,8 @@
                             <input type="radio" name="sample-kind-{{ $task->id }}" value="images" wire:model="orderWorkflowActionPayload.sample_kind">
                             <span class="ft-sample-choice-content">
                                 <span class="ft-prototype-choice-icon" aria-hidden="true">▧</span>
-                                <strong>Sample images · email only</strong>
-                                <small>Supplier sends sample pictures by email. No physical shipment is required.</small>
+                                <strong>Sample files · email only</strong>
+                                <small>Supplier sends images, PDFs or Word documents by email. No physical shipment is required.</small>
                             </span>
                         </label>
                     </div>
@@ -349,7 +352,7 @@
                     <p class="ft-prototype-modal-copy">Only the existing sample task is used. Its title, owner, status and action change after each handoff.</p>
                     <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="closeOrderWorkflowAction">Cancel</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_request')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Send preparation request</x-ui.button></div>
                 @elseif(in_array($sampleState, ['supplier_prepare', 'supplier_revision'], true))
-                    <p class="ft-prototype-modal-copy"><strong>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample images · email only' }}</strong></p>
+                    <p class="ft-prototype-modal-copy"><strong>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only' }}</strong></p>
                     <p class="ft-prototype-modal-copy">{{ $sampleState === 'supplier_revision' ? 'Supplier is preparing the revised sample.' : 'Waiting for the supplier to prepare the sample.' }}</p>
                     @if(!empty($sample['request_notes'])) <p class="ft-prototype-modal-copy">Instructions: {{ $sample['request_notes'] }}</p> @endif
                     @if($sampleState === 'supplier_revision') <p class="ft-prototype-modal-copy">Revision requested: {{ $sample['review_note'] ?? '' }}</p> @endif
@@ -361,17 +364,51 @@
                     <label class="ft-prototype-field ft-prototype-field--top"><span>Receipt note (optional)</span><textarea wire:model="orderWorkflowActionPayload.receipt_note" maxlength="1000" rows="3" placeholder="Sample received and checked"></textarea></label>
                     <p class="ft-prototype-modal-copy">After receipt, record approval or revision. If approved, Main ERP will record onward shipment.</p>
                     <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="closeOrderWorkflowAction">Cancel</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_received')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Confirm sample received</x-ui.button></div>
-                @elseif($sampleState === 'flow_decision' && $step !== 'sample_revision')
-                    <p class="ft-prototype-modal-copy">2. Inform supplier: approved or revision required. {{ $samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample images were recorded by email.' }}</p>
-                    <div class="ft-prototype-choice-grid">
-                        <button type="button" wire:click="submitOrderWorkflowAction('sample_approved')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction"><span class="ft-prototype-choice-icon">✓</span><strong>Sample Approved</strong><small>{{ $samplePhysical ? 'Notify supplier, then record onward shipment in Main ERP.' : 'Notify supplier and unlock Production.' }}</small></button>
-                        <button type="button" wire:click="$set('orderWorkflowActionStep','sample_revision')"><span class="ft-prototype-choice-icon">↺</span><strong>Revision Required</strong><small>Supplier prepares a revised sample in the same task.</small></button>
-                    </div>
-                @elseif($sampleState === 'flow_decision' && $step === 'sample_revision')
-                    <p class="ft-prototype-modal-copy">Revision Required · Notify supplier to prepare a new sample version in this same task.</p>
-                    <label class="ft-prototype-field ft-prototype-field--top"><span>Revision instructions (required)</span><textarea wire:model="orderWorkflowActionPayload.review_note" maxlength="1500" rows="3" placeholder="Describe the changes required"></textarea></label>
-                    @error('orderWorkflowActionPayload.review_note')<p class="validation-error">{{ $message }}</p>@enderror
-                    <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="$set('orderWorkflowActionStep','main')">Back</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_revise')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Send sample decision</x-ui.button></div>
+                @elseif($sampleState === 'flow_decision')
+                    <p class="ft-prototype-modal-copy">{{ $step === 'sample_revision' ? 'Revision Required · Notify supplier to prepare a new sample version in this same task.' : '2. Inform supplier: approved or revision required. '.($samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample files were recorded by email.') }}</p>
+                    @if(!$samplePhysical && ($sample['kind'] ?? '') === 'images')
+                        @php $reviewImage = \App\Services\Orders\SampleWorkflowService::reviewImage($job, $task, $sample); @endphp
+                        @if($reviewImage)
+                            @php
+                                $sampleMime = (string) $reviewImage->mime_type;
+                                $sampleInline = \App\Support\SampleAttachment::inlineImage($sampleMime);
+                                $samplePdf = $sampleMime === 'application/pdf';
+                            @endphp
+                            <section class="ft-prototype-field" aria-label="Submitted sample attachment" wire:key="sample-review-image-{{ $reviewImage->id }}">
+                                <span>Submitted sample attachment</span>
+                                @if($sampleInline)
+                                    <div class="ft-prototype-artwork-canvas">
+                                        <div class="ft-prototype-artwork-canvas-item">
+                                            <img src="{{ route('documents.open', $reviewImage) }}" alt="Submitted sample: {{ $reviewImage->name }}">
+                                        </div>
+                                    </div>
+                                @else
+                                    <div class="ft-prototype-artwork-file">
+                                        <span>{{ strtoupper(pathinfo($reviewImage->name, PATHINFO_EXTENSION)) }}</span>
+                                        <strong>{{ $reviewImage->name }}</strong>
+                                    </div>
+                                @endif
+                                @if($sampleInline)<div class="ft-sample-details"><dl><dt>File</dt><dd>{{ $reviewImage->name }}</dd></dl></div>@endif
+                                <div class="ft-prototype-artwork-actions">
+                                    @if($sampleInline)<a href="{{ route('documents.open', $reviewImage) }}" target="_blank" rel="noopener">Open full-size image</a>
+                                    @elseif($samplePdf)<a href="{{ route('documents.open', $reviewImage) }}" target="_blank" rel="noopener">Open PDF</a>@endif
+                                    <a href="{{ route('documents.download', $reviewImage) }}">{{ $sampleInline || $samplePdf ? 'Download' : 'Download to review' }}</a>
+                                </div>
+                            </section>
+                        @else
+                            <p class="ft-prototype-modal-copy">The submitted sample attachment is not available to review.</p>
+                        @endif
+                    @endif
+                    @if($step !== 'sample_revision')
+                        <div class="ft-prototype-choice-grid">
+                            <button type="button" wire:click="submitOrderWorkflowAction('sample_approved')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction"><span class="ft-prototype-choice-icon">✓</span><strong>Sample Approved</strong><small>{{ $samplePhysical ? 'Notify supplier, then record onward shipment in Main ERP.' : 'Notify supplier and unlock Production.' }}</small></button>
+                            <button type="button" wire:click="$set('orderWorkflowActionStep','sample_revision')"><span class="ft-prototype-choice-icon">↺</span><strong>Revision Required</strong><small>Supplier prepares a revised sample in the same task.</small></button>
+                        </div>
+                    @else
+                        <label class="ft-prototype-field ft-prototype-field--top"><span>Revision instructions (required)</span><textarea wire:model="orderWorkflowActionPayload.review_note" maxlength="1500" rows="3" placeholder="Describe the changes required"></textarea></label>
+                        @error('orderWorkflowActionPayload.review_note')<p class="validation-error">{{ $message }}</p>@enderror
+                        <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="$set('orderWorkflowActionStep','main')">Back</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_revise')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Send sample decision</x-ui.button></div>
+                    @endif
                 @elseif($sampleState === 'flow_ship')
                     <p class="ft-prototype-modal-copy">3. Ship physical sample · FlowTracker Main ERP. The sample is already approved and the supplier has been notified.</p>
                     <div class="ft-prototype-field ft-prototype-field--top ft-sample-shipping-method-field">
@@ -400,11 +437,11 @@
                     <p class="ft-prototype-modal-copy">Sample approved · Supplier notified · Production can continue.</p>
                     <div class="ft-sample-details">
                         <dl>
-                            <dt>Sample type</dt><dd>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample images · email only' }}</dd>
+                            <dt>Sample type</dt><dd>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only' }}</dd>
                             <dt>Revision count</dt><dd>{{ (int) ($sample['revisions'] ?? 0) }}</dd>
                             @if(!empty($sample['received_on']))<dt>Date received</dt><dd>{{ $sample['received_on'] }}</dd>@endif
                             @if(!empty($sample['email_to']))<dt>Email recipient</dt><dd>{{ $sample['email_to'] }}</dd>@endif
-                            @if(!empty($sample['image_name']))<dt>Sample image</dt><dd>{{ $sample['image_name'] }}</dd>@endif
+                            @if(!empty($sample['image_name']))<dt>Sample attachment</dt><dd>{{ $sample['image_name'] }}</dd>@endif
                             @if(!empty($sample['shipping']))
                                 <dt>Shipment</dt><dd>{{ ($sample['shipping']['method'] ?? '') . ' · ' . ($sample['shipping']['carrier'] ?? '') }}</dd>
                                 <dt>Tracking ID</dt><dd>{{ $sample['shipping']['tracking'] ?? '' }}</dd>
@@ -413,13 +450,6 @@
                         </dl>
                     </div>
                     <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="closeOrderWorkflowAction">Close</x-ui.button></div>
-                @endif
-                @if($sampleState !== 'request' && !empty($payload['sample_history']))
-                    <section class="ft-sample-history"><h3>Activity history</h3>
-                        @foreach($payload['sample_history'] as $history)
-                            <div class="ft-sample-history-entry"><strong>{{ $history['description'] ?? '' }}</strong><small>{{ $history['actor'] ?? '' }} · {{ $history['at'] ?? '' }}</small></div>
-                        @endforeach
-                    </section>
                 @endif
             @elseif($step === 'cancel_artwork')
                 <div class="ft-artwork-cancellation">

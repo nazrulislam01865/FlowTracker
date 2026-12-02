@@ -392,7 +392,6 @@ class OrderWorkflowActionService
 
         if ($key === 'ART_SAMPLE_APPROVAL') {
             $payload['sample'] = app(\App\Services\Orders\SampleWorkflowService::class)->snapshot($job, $task);
-            $payload['sample_history'] = app(\App\Services\Orders\SampleWorkflowService::class)->history($job, $task);
             $payload['sample_kind'] = 'physical';
             $payload['received_on'] = app(WorkspaceSettingsService::class)->localToday()->toDateString();
             $payload['shipping_method_id'] = null;

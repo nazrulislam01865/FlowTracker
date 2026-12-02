@@ -2,16 +2,21 @@
 
 namespace App\Http\Controllers\SupplierBridge;
 
+use App\DTOs\Email\EmailMessage;
+use App\Exceptions\EmailDeliveryException;
 use App\Models\FlowJob;
 use App\Models\SupplierTaskAssignment;
 use App\Models\Task;
 use App\Models\User;
 use App\Services\AccessControlService;
+use App\Services\Email\EmailService;
+use App\Services\Email\ModuleEmailControlService;
 use App\Services\OrderWorkflowActionService;
 use App\Services\WorkspaceSettingsService;
 use App\Services\DocumentService;
 use App\Services\SecureDocumentStorage;
 use App\Support\AttachmentUpload;
+use App\Support\SampleAttachment;
 use App\Services\SupplierBridge\SupplierWorkflowProjection;
 use App\Support\OrderDetailPresenter;
 use App\Support\OrderTaskRequirement;
@@ -20,6 +25,7 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 /** Only FlowTracker can decide whether a signed supplier task request is authorized. */
 final class ReceiveSupplierTaskAction extends Controller
@@ -208,12 +214,12 @@ final class ReceiveSupplierTaskAction extends Controller
             if ($multipart) {
                 abort_unless($access->can($actor, 'documents', 'create'), 403);
                 // Same document formats and limits as internal FlowTracker uploads.
-                $maxKb = $sampleImage ? 10240 : ($key === 'ART_PREPARE_UPLOAD'
+                $maxKb = $sampleImage ? SampleAttachment::MAX_KILOBYTES : ($key === 'ART_PREPARE_UPLOAD'
                     ? AttachmentUpload::ARTWORK_MAX_KILOBYTES : AttachmentUpload::STANDARD_MAX_KILOBYTES);
                 Validator::make(['files' => $files], [
                     'files' => ['required', 'array', 'min:1', 'max:'.($sampleImage ? 1 : 5)],
                     'files.*' => $sampleImage
-                        ? ['required', 'image', 'max:10240']
+                        ? SampleAttachment::rules()
                         : AttachmentUpload::itemRules(AttachmentUpload::BUSINESS_DOCUMENTS, $maxKb),
                 ])->validate();
                 $documentService = app(DocumentService::class);
@@ -241,7 +247,15 @@ final class ReceiveSupplierTaskAction extends Controller
                         $replacementFiles, $task, $actor, $data['note'], 'documents');
                 } else {
                     abort_unless(empty($validated['payload']['file_source_ids']), 422);
-                    $documents = $documentService->storeMany($files, $data, $actor, 'documents');
+                    try {
+                        $documents = $documentService->storeMany($files, $data, $actor, 'documents');
+                    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
+                        if (! $sampleImage || $exception->getStatusCode() !== 422) throw $exception;
+                        // SecureDocumentStorage already logs scanner failures for administrators.
+                        throw ValidationException::withMessages([
+                            'sample_attachment_rejected' => 'The sample attachment did not pass FlowTracker secure storage checks.',
+                        ]);
+                    }
                 }
                 $storedPaths = $documents->pluck('path')->filter()->all();
             }
@@ -249,21 +263,38 @@ final class ReceiveSupplierTaskAction extends Controller
             if ($isSample && $sampleImage) {
                 $image = $documents->last();
                 $actionPayload['image_name'] = (string) $image->name;
-                // An image-only sample really sends the attachment to the chosen
+                $actionPayload['image_document_id'] = (int) $image->id;
+                // An email-only sample really sends the attachment to the chosen
                 // email recipient; the HTML prototype's demo-only behavior is
                 // deliberately not carried into production.
                 $recipient = trim((string) ($actionPayload['email_to'] ?? ''));
                 abort_unless(filter_var($recipient, FILTER_VALIDATE_EMAIL), 422, 'A valid email recipient is required.');
-                $file = $files[0];
-                \Illuminate\Support\Facades\Mail::raw(
-                    'Sample images for order '.$job->displayOrderNumber().'.' . "\n\n" .
-                    trim((string) ($actionPayload['supplier_note'] ?? '')),
-                    function ($message) use ($recipient, $file, $job): void {
-                        $message->to($recipient)->subject('Sample images - '.$job->displayOrderNumber());
-                        $message->attachData(file_get_contents($file->getRealPath()),
-                            basename($file->getClientOriginalName()), ['mime' => $file->getMimeType()]);
-                    },
-                );
+                // Explicit send: do not record the sample as emailed if the
+                // workspace email switch is off or the configured provider fails.
+                if (! app(ModuleEmailControlService::class)->orderEnabled()) {
+                    throw ValidationException::withMessages([
+                        'sample_email_disabled' => 'Order email is disabled in FlowTracker. Contact your administrator.',
+                    ]);
+                }
+                try {
+                    app(EmailService::class)->sendNow(new EmailMessage(
+                        to: $recipient,
+                        subject: 'Sample attachment - '.$job->displayOrderNumber(),
+                        text: 'Sample attachment for order '.$job->displayOrderNumber().".\n\n".
+                            trim((string) ($actionPayload['supplier_note'] ?? '')),
+                        attachments: [EmailMessage::storageAttachment(
+                            (string) config('flowtrack.document_disk', 'flowtrack_private'),
+                            (string) $image->path, (string) $image->name, (string) $image->mime_type,
+                        )],
+                        context: ['type' => 'order_sample_image', 'flow_job_id' => $orderId, 'task_id' => $taskId],
+                    ));
+                } catch (EmailDeliveryException $exception) {
+                    // EmailService has already recorded the provider failure.
+                    // The outer transaction and file cleanup leave the task retryable.
+                    throw ValidationException::withMessages([
+                        'sample_email_failed' => 'Sample attachment email could not be sent. Contact your administrator or try again.',
+                    ]);
+                }
             }
             if ($key === 'SHIP_PACKAGE') {
                 // Shipment date is the verified server-side dispatch date, not
