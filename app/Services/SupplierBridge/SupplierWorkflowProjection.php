@@ -281,6 +281,8 @@ final class SupplierWorkflowProjection
                     'status' => mb_substr((string) ($task->status ?: 'Ready'), 0, 100),
                     'display_status' => $clientSampleDecided ? 'Completed' : ($sampleDisplay['status'] ?? null),
                     'sample' => $supplierSample,
+                    'can_retry_sample_email' => $isAssigned && ! in_array(strtolower((string) $order->status), ['draft', 'cancelled'], true)
+                        && \App\Services\Orders\SampleWorkflowService::canRetryEmail($supplierSample),
                     'sample_description' => $sampleDisplay['description'] ?? null,
                     'mode' => $clientSampleDecided ? 'done' : $mode, 'required' => OrderTaskRequirement::isRequired($task),
                     'assignee' => $key === 'PROD_SET_ESTIMATED_DELIVERY'

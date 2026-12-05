@@ -5,6 +5,8 @@ namespace App\Http\Controllers\SupplierBridge;
 use App\DTOs\Email\EmailMessage;
 use App\Exceptions\EmailDeliveryException;
 use App\Models\FlowJob;
+use App\Models\Document;
+use App\Services\Orders\SampleWorkflowService;
 use App\Models\SupplierTaskAssignment;
 use App\Models\Task;
 use App\Models\User;
@@ -108,6 +110,8 @@ final class ReceiveSupplierTaskAction extends Controller
             'payload.qc_comments' => ['sometimes', 'nullable', 'string', 'max:2000'],
             'payload.issue_category' => ['sometimes', 'string', 'max:100'],
             'payload.erp_reference' => ['sometimes', 'string', 'max:150'],
+            'payload.send_email' => ['sometimes', 'boolean'],
+            'payload.sample_document_id' => ['sometimes', 'integer', 'min:1'],
             'payload.email_to' => ['sometimes', 'email', 'max:255'],
             'payload.supplier_note' => ['sometimes', 'nullable', 'string', 'max:1000'],
             'payload.carrier' => ['sometimes', 'string', 'max:150'],
@@ -178,139 +182,139 @@ final class ReceiveSupplierTaskAction extends Controller
             if (DB::table('supplier_task_action_receipts')->where('request_uuid', $validated['request_uuid'])->exists()) {
                 return response()->json(['received' => true, 'duplicate' => true]);
             }
-            abort_unless(hash_equals((string) ($task->status ?: 'Ready'), $validated['expected_status']), 409);
-            $job->loadMissing(['phase', 'workflow.phases.taskPack.items', 'tasks.setupTemplate']);
-            $key = SupplierWorkflowProjection::actionKey(
-                OrderTaskRequirement::automationKey($task), (int) ($job->phase?->sequence ?? 0));
-            abort_unless($key !== null && $key !== 'PROD_SET_ESTIMATED_DELIVERY', 403);
-            $decision = $validated['decision'];
-            // QC Documents are the same separate task-evidence operation used
-            // in FlowTracker. They must never pass/fail or resolve a QC task.
-            $qcAttachment = $decision === 'attach' && in_array($key, ['QC_CHECK', 'QC_ISSUE'], true)
-                && (int) $task->workflow_phase_id === (int) $job->workflow_phase_id
-                && ! $job->completed_at && strcasecmp((string) $job->status, 'Completed') !== 0;
-            abort_unless($qcAttachment || SupplierWorkflowProjection::taskMode($job, $task) === 'active', 409);
-            // The ERP upload and the client's later decision are separate
-            // canonical transitions; do not accept a shortcut across them.
-            abort_unless($qcAttachment || in_array($decision,
-                SupplierWorkflowProjection::decisionsForStatus($key, (string) $task->status), true), 409);
-            abort_unless($multipart === (count($files) > 0), 422);
-            $isDocumentTask = in_array($key, SupplierWorkflowProjection::DOCUMENT_KEYS, true);
-            $isSample = $key === 'ART_SAMPLE_APPROVAL';
-            $sample = $isSample
-                ? app(\App\Services\Orders\SampleWorkflowService::class)->snapshot($job, $task) : [];
-            $sampleImage = $isSample && ($sample['kind'] ?? '') === 'images';
-            abort_if($multipart && in_array($key, ['QC_CHECK', 'QC_ISSUE', 'QC_APPROVE_SHIPMENT'], true)
-                && ! $qcAttachment, 422);
-            abort_unless(($isDocumentTask && $multipart && $decision === 'upload')
-                || ($qcAttachment && $multipart)
-                || ($isSample && $decision === 'sample_prepared' && $multipart === $sampleImage)
-                || (! $isDocumentTask && ! $qcAttachment && ! $isSample
-                    && ! $multipart && $decision !== 'upload' && $decision !== 'attach'), 422);
-            $actor = User::query()->where('is_active', true)->findOrFail($assignment->assigned_by);
-            $access = app(AccessControlService::class);
-            abort_unless($access->canEditTask($actor, $task), 403);
+            $retryEmail = $validated['decision'] === 'sample_email_retry';
+            if (! $retryEmail) {
+                abort_unless(hash_equals((string) ($task->status ?: 'Ready'), $validated['expected_status']), 409);
+            }
+            $emailResult = [];
+            if ($retryEmail) {
+                abort_unless(OrderTaskRequirement::automationKey($task) === 'ART_SAMPLE_APPROVAL' && ! $multipart, 403);
+                $actor = User::query()->where('is_active', true)->findOrFail($assignment->assigned_by);
+                abort_unless(app(AccessControlService::class)->canEditTask($actor, $task), 403);
+                $samples = app(SampleWorkflowService::class);
+                $sample = $samples->snapshot($job, $task);
+                abort_unless(SampleWorkflowService::canRetryEmail($sample)
+                    && (int) $sample['image_document_id'] === (int) ($validated['payload']['sample_document_id'] ?? 0), 409);
+                $image = Document::query()->where('flow_job_id', $orderId)->where('task_id', $taskId)
+                    ->findOrFail($sample['image_document_id']);
+                abort_unless((string) $image->name === (string) $sample['image_name']
+                    && SampleAttachment::matches((string) pathinfo($image->name, PATHINFO_EXTENSION), (string) $image->mime_type), 422);
+                $emailResult = $this->sendSampleEmail($job, $task, $image, $sample);
+                $samples->recordEmailRetry($job, $task, $actor, $sample, $emailResult);
+                $decision = $validated['decision'];
+                $changed = $task;
+            } else {
+                $job->loadMissing(['phase', 'workflow.phases.taskPack.items', 'tasks.setupTemplate']);
+                $key = SupplierWorkflowProjection::actionKey(
+                    OrderTaskRequirement::automationKey($task), (int) ($job->phase?->sequence ?? 0));
+                abort_unless($key !== null && $key !== 'PROD_SET_ESTIMATED_DELIVERY', 403);
+                $decision = $validated['decision'];
+                // QC Documents are the same separate task-evidence operation used
+                // in FlowTracker. They must never pass/fail or resolve a QC task.
+                $qcAttachment = $decision === 'attach' && in_array($key, ['QC_CHECK', 'QC_ISSUE'], true)
+                    && (int) $task->workflow_phase_id === (int) $job->workflow_phase_id
+                    && ! $job->completed_at && strcasecmp((string) $job->status, 'Completed') !== 0;
+                abort_unless($qcAttachment || SupplierWorkflowProjection::taskMode($job, $task) === 'active', 409);
+                // The ERP upload and the client's later decision are separate
+                // canonical transitions; do not accept a shortcut across them.
+                abort_unless($qcAttachment || in_array($decision,
+                    SupplierWorkflowProjection::decisionsForStatus($key, (string) $task->status), true), 409);
+                abort_unless($multipart === (count($files) > 0), 422);
+                $isDocumentTask = in_array($key, SupplierWorkflowProjection::DOCUMENT_KEYS, true);
+                $isSample = $key === 'ART_SAMPLE_APPROVAL';
+                $sample = $isSample
+                    ? app(\App\Services\Orders\SampleWorkflowService::class)->snapshot($job, $task) : [];
+                $sampleImage = $isSample && ($sample['kind'] ?? '') === 'images';
+                abort_if($multipart && in_array($key, ['QC_CHECK', 'QC_ISSUE', 'QC_APPROVE_SHIPMENT'], true)
+                    && ! $qcAttachment, 422);
+                abort_unless(($isDocumentTask && $multipart && $decision === 'upload')
+                    || ($qcAttachment && $multipart)
+                    || ($isSample && $decision === 'sample_prepared' && $multipart === $sampleImage)
+                    || (! $isDocumentTask && ! $qcAttachment && ! $isSample
+                        && ! $multipart && $decision !== 'upload' && $decision !== 'attach'), 422);
+                $actor = User::query()->where('is_active', true)->findOrFail($assignment->assigned_by);
+                $access = app(AccessControlService::class);
+                abort_unless($access->canEditTask($actor, $task), 403);
 
-            if ($multipart) {
-                abort_unless($access->can($actor, 'documents', 'create'), 403);
-                // Same document formats and limits as internal FlowTracker uploads.
-                $maxKb = $sampleImage ? SampleAttachment::MAX_KILOBYTES : ($key === 'ART_PREPARE_UPLOAD'
-                    ? AttachmentUpload::ARTWORK_MAX_KILOBYTES : AttachmentUpload::STANDARD_MAX_KILOBYTES);
-                Validator::make(['files' => $files], [
-                    'files' => ['required', 'array', 'min:1', 'max:'.($sampleImage ? 1 : 5)],
-                    'files.*' => $sampleImage
-                        ? SampleAttachment::rules()
-                        : AttachmentUpload::itemRules(AttachmentUpload::BUSINESS_DOCUMENTS, $maxKb),
-                ])->validate();
-                $documentService = app(DocumentService::class);
-                $task->loadMissing(['job', 'documentCategory', 'setupTemplate.documentCategory']);
-                $data = ['flow_job_id' => $orderId, 'task_id' => $taskId,
-                    'client_id' => $task->job?->client_id,
-                    'note' => 'Uploaded from Supplier Portal by '.mb_substr((string) $validated['user_name'], 0, 120)];
-                if ($documentService->taskHasRequirement($task)) {
-                    $data['require_task_pack_requirement'] = true;
-                } else {
-                    $data['category'] = 'Task attachment';
-                }
-                if ($key === 'ART_PREPARE_UPLOAD'
-                    && ($documentService->pendingArtworkRevision($task)['active'] ?? false)) {
-                    // Reuse the existing selective replacement service. A digest-
-                    // signed source ID must match each current revision target.
-                    $sourceIds = $validated['payload']['file_source_ids'] ?? [];
-                    abort_unless(count($sourceIds) === count($files), 422);
-                    $replacementFiles = [];
-                    foreach ($files as $i => $file) {
-                        $replacementFiles[(int) $sourceIds[$i]] = $file;
+                if ($multipart) {
+                    abort_unless($access->can($actor, 'documents', 'create'), 403);
+                    // Same document formats and limits as internal FlowTracker uploads.
+                    $maxKb = $sampleImage ? SampleAttachment::MAX_KILOBYTES : ($key === 'ART_PREPARE_UPLOAD'
+                        ? AttachmentUpload::ARTWORK_MAX_KILOBYTES : AttachmentUpload::STANDARD_MAX_KILOBYTES);
+                    Validator::make(['files' => $files], [
+                        'files' => ['required', 'array', 'min:1', 'max:'.($sampleImage ? 1 : 5)],
+                        'files.*' => $sampleImage
+                            ? SampleAttachment::rules()
+                            : AttachmentUpload::itemRules(AttachmentUpload::BUSINESS_DOCUMENTS, $maxKb),
+                    ])->validate();
+                    $documentService = app(DocumentService::class);
+                    $task->loadMissing(['job', 'documentCategory', 'setupTemplate.documentCategory']);
+                    $data = ['flow_job_id' => $orderId, 'task_id' => $taskId,
+                        'client_id' => $task->job?->client_id,
+                        'note' => 'Uploaded from Supplier Portal by '.mb_substr((string) $validated['user_name'], 0, 120)];
+                    if ($documentService->taskHasRequirement($task)) {
+                        $data['require_task_pack_requirement'] = true;
+                    } else {
+                        $data['category'] = 'Task attachment';
                     }
-                    abort_unless(count($replacementFiles) === count($files), 422);
-                    $documents = $documentService->storeArtworkRevision(
-                        $replacementFiles, $task, $actor, $data['note'], 'documents');
-                } else {
-                    abort_unless(empty($validated['payload']['file_source_ids']), 422);
-                    try {
-                        $documents = $documentService->storeMany($files, $data, $actor, 'documents');
-                    } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
-                        if (! $sampleImage || $exception->getStatusCode() !== 422) throw $exception;
-                        // SecureDocumentStorage already logs scanner failures for administrators.
-                        throw ValidationException::withMessages([
-                            'sample_attachment_rejected' => 'The sample attachment did not pass FlowTracker secure storage checks.',
-                        ]);
+                    if ($key === 'ART_PREPARE_UPLOAD'
+                        && ($documentService->pendingArtworkRevision($task)['active'] ?? false)) {
+                        // Reuse the existing selective replacement service. A digest-
+                        // signed source ID must match each current revision target.
+                        $sourceIds = $validated['payload']['file_source_ids'] ?? [];
+                        abort_unless(count($sourceIds) === count($files), 422);
+                        $replacementFiles = [];
+                        foreach ($files as $i => $file) {
+                            $replacementFiles[(int) $sourceIds[$i]] = $file;
+                        }
+                        abort_unless(count($replacementFiles) === count($files), 422);
+                        $documents = $documentService->storeArtworkRevision(
+                            $replacementFiles, $task, $actor, $data['note'], 'documents');
+                    } else {
+                        abort_unless(empty($validated['payload']['file_source_ids']), 422);
+                        try {
+                            $documents = $documentService->storeMany($files, $data, $actor, 'documents');
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
+                            if (! $sampleImage || $exception->getStatusCode() !== 422) throw $exception;
+                            // SecureDocumentStorage already logs scanner failures for administrators.
+                            throw ValidationException::withMessages([
+                                'sample_attachment_rejected' => 'The sample attachment did not pass FlowTracker secure storage checks.',
+                            ]);
+                        }
                     }
+                    $storedPaths = $documents->pluck('path')->filter()->all();
                 }
-                $storedPaths = $documents->pluck('path')->filter()->all();
-            }
-            $actionPayload = $validated['payload'] ?? [];
-            if ($isSample && $sampleImage) {
-                $image = $documents->last();
-                $actionPayload['image_name'] = (string) $image->name;
-                $actionPayload['image_document_id'] = (int) $image->id;
-                // An email-only sample really sends the attachment to the chosen
-                // email recipient; the HTML prototype's demo-only behavior is
-                // deliberately not carried into production.
-                $recipient = trim((string) ($actionPayload['email_to'] ?? ''));
-                abort_unless(filter_var($recipient, FILTER_VALIDATE_EMAIL), 422, 'A valid email recipient is required.');
-                // Explicit send: do not record the sample as emailed if the
-                // workspace email switch is off or the configured provider fails.
-                if (! app(ModuleEmailControlService::class)->orderEnabled()) {
-                    throw ValidationException::withMessages([
-                        'sample_email_disabled' => 'Order email is disabled in FlowTracker. Contact your administrator.',
-                    ]);
+                $actionPayload = $validated['payload'] ?? [];
+                if ($isSample && $sampleImage) {
+                    $image = $documents->last();
+                    $actionPayload['image_name'] = (string) $image->name;
+                    $actionPayload['image_document_id'] = (int) $image->id;
+                    $sendEmail = (bool) ($actionPayload['send_email'] ?? true);
+                    if ($sendEmail) {
+                        abort_unless(filter_var($actionPayload['email_to'] ?? '', FILTER_VALIDATE_EMAIL), 422, 'A valid email recipient is required.');
+                        $emailResult = $this->sendSampleEmail($job, $task, $image, $actionPayload);
+                    } else {
+                        $actionPayload['email_to'] = '';
+                        $emailResult = ['email_status' => 'skipped', 'email_error' => ''];
+                    }
+                    $actionPayload = array_merge($actionPayload, $emailResult);
                 }
-                try {
-                    app(EmailService::class)->sendNow(new EmailMessage(
-                        to: $recipient,
-                        subject: 'Sample attachment - '.$job->displayOrderNumber(),
-                        text: 'Sample attachment for order '.$job->displayOrderNumber().".\n\n".
-                            trim((string) ($actionPayload['supplier_note'] ?? '')),
-                        attachments: [EmailMessage::storageAttachment(
-                            (string) config('flowtrack.document_disk', 'flowtrack_private'),
-                            (string) $image->path, (string) $image->name, (string) $image->mime_type,
-                        )],
-                        context: ['type' => 'order_sample_image', 'flow_job_id' => $orderId, 'task_id' => $taskId],
-                    ));
-                } catch (EmailDeliveryException $exception) {
-                    // EmailService has already recorded the provider failure.
-                    // The outer transaction and file cleanup leave the task retryable.
-                    throw ValidationException::withMessages([
-                        'sample_email_failed' => 'Sample attachment email could not be sent. Contact your administrator or try again.',
-                    ]);
+                if ($key === 'SHIP_PACKAGE') {
+                    // Shipment date is the verified server-side dispatch date, not
+                    // a value supplied by the supplier. The planned supplier ship
+                    // date stored on the order is not modified by dispatch.
+                    $actionPayload['shipment_date'] = app(WorkspaceSettingsService::class)->localToday()->toDateString();
                 }
+                $changed = $qcAttachment
+                    ? $task // Evidence only; QC status, progress and dependencies never change.
+                    : ($isSample
+                        ? $this->completeSupplierSample($task, $job, $actor, $decision, $actionPayload)
+                        : ($isDocumentTask
+                            ? $this->completeUploadedTask($task, $actor)
+                            : app(OrderWorkflowActionService::class)->perform(
+                                $task, $actor, $decision, $validated['comment'] ?? '', $actionPayload,
+                            )));
             }
-            if ($key === 'SHIP_PACKAGE') {
-                // Shipment date is the verified server-side dispatch date, not
-                // a value supplied by the supplier. The planned supplier ship
-                // date stored on the order is not modified by dispatch.
-                $actionPayload['shipment_date'] = app(WorkspaceSettingsService::class)->localToday()->toDateString();
-            }
-            $changed = $qcAttachment
-                ? $task // Evidence only; QC status, progress and dependencies never change.
-                : ($isSample
-                    ? $this->completeSupplierSample($task, $job, $actor, $decision, $actionPayload)
-                    : ($isDocumentTask
-                        ? $this->completeUploadedTask($task, $actor)
-                        : app(OrderWorkflowActionService::class)->perform(
-                            $task, $actor, $decision, $validated['comment'] ?? '', $actionPayload,
-                        )));
             // Immutable audit identifying the actual supplier principal (not the FlowTracker delegate).
             $job->activities()->create([
                 'user_id' => $actor->id, 'event' => 'supplier.workflow_task_action',
@@ -325,15 +329,56 @@ final class ReceiveSupplierTaskAction extends Controller
                 'request_uuid' => $validated['request_uuid'], 'task_id' => $taskId,
                 'supplier_id' => $supplierId, 'created_at' => now(),
             ]);
-            app(\App\Services\SupplierBridge\QueueChangedOrder::class)->mark($orderId);
-            return response()->json(['received' => true, 'task_status' => $changed->status]);
-            }, $multipart ? 1 : 3);
+            // Sample preparation already marks the order from SampleWorkflowService.
+            if ($retryEmail || ! $isSample) {
+                app(\App\Services\SupplierBridge\QueueChangedOrder::class)->mark($orderId);
+            }
+            return response()->json(['received' => true, 'task_status' => $changed->status] + $emailResult);
+            }, ($multipart || $validated['decision'] === 'sample_email_retry') ? 1 : 3);
         } catch (\Throwable $exception) {
             foreach ($storedPaths as $path) {
                 try { app(SecureDocumentStorage::class)->delete($path); }
                 catch (\Throwable $cleanup) { report($cleanup); }
             }
             throw $exception;
+        }
+    }
+
+    /** Email delivery is a separate outcome, never a prerequisite for sample submission. */
+    private function sendSampleEmail(FlowJob $job, Task $task, Document $image, array $sample): array
+    {
+        if (! app(ModuleEmailControlService::class)->orderEnabled()) {
+            return ['email_status' => 'failed', 'email_error' => 'Order email is disabled in FlowTracker. Contact your administrator.'];
+        }
+        try {
+            app(EmailService::class)->sendNow(new EmailMessage(
+                to: (string) $sample['email_to'],
+                subject: 'Sample attachment - '.$job->displayOrderNumber(),
+                text: 'Sample attachment for order '.$job->displayOrderNumber().".\n\n".
+                    trim((string) ($sample['supplier_note'] ?? '')),
+                attachments: [EmailMessage::storageAttachment(
+                    (string) config('flowtrack.document_disk', 'flowtrack_private'),
+                    (string) $image->path, (string) $image->name, (string) $image->mime_type,
+                )],
+                context: ['type' => 'order_sample_image', 'flow_job_id' => (int) $job->id, 'task_id' => (int) $task->id],
+            ));
+            return ['email_status' => 'sent', 'email_error' => ''];
+        } catch (EmailDeliveryException $exception) {
+            $detail = (string) $exception->getPrevious()?->getMessage();
+            // E2A emits an HTTP status, provider code and bounded message, rather
+            // than raw response bodies. Do not expose arbitrary transport errors,
+            // filesystem paths, credentials or addresses from other mailers.
+            if (str_starts_with($detail, 'E2A email request failed with HTTP ')) {
+                $detail = preg_replace('~https?://\\S+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}|(?:Bearer|api[_ -]?key|token|password)\\s*[:=]?\\s*[^\\s,;]+~i', '[redacted]', $detail) ?? '';
+                $detail = mb_substr(strip_tags($detail), 0, 500);
+            } elseif (str_starts_with($detail, 'E2A composed message exceeds the 10 MiB limit.')) {
+                $detail = 'E2A composed message exceeds the 10 MiB limit.';
+            } elseif (str_starts_with($detail, 'E2A attachment exceeds the 10 MiB per-file limit:')) {
+                $detail = 'E2A attachment exceeds the 10 MiB per-file limit.';
+            } else {
+                $detail = $exception->getMessage();
+            }
+            return ['email_status' => 'failed', 'email_error' => $detail];
         }
     }
 

@@ -38,7 +38,7 @@ final class SampleWorkflowService
     public static function presentation(Task $task): array
     {
         return match (self::state($task)) {
-            'request' => ['title' => 'Inform supplier to prepare sample', 'description' => 'Choose physical shipment or files by email', 'action' => 'Request sample', 'status' => 'Ready'],
+            'request' => ['title' => 'Inform supplier to prepare sample', 'description' => 'Choose physical shipment or sample files', 'action' => 'Request sample', 'status' => 'Ready'],
             'supplier_prepare' => ['title' => 'Supplier preparing sample', 'description' => 'Request sent to supplier', 'action' => 'View request', 'status' => 'Waiting for Supplier'],
             'flow_receive' => ['title' => 'Confirm sample received', 'description' => 'Supplier confirmed preparation · Record receipt in Main ERP', 'action' => 'Confirm sample received', 'status' => 'Ready'],
             'flow_decision' => ['title' => 'Sample approval / revision', 'description' => 'Record the client sample decision', 'action' => 'Record sample decision', 'status' => 'Waiting for Client'],
@@ -52,7 +52,7 @@ final class SampleWorkflowService
     {
         $kind = ($sample['kind'] ?? '') === 'physical' ? 'physical' : 'images';
         return match (self::state($task)) {
-            'supplier_prepare' => ['title' => $kind === 'physical' ? 'Prepare physical sample' : 'Send sample files by email', 'description' => $sample['request_notes'] ?? '', 'status' => 'Ready'],
+            'supplier_prepare' => ['title' => $kind === 'physical' ? 'Prepare physical sample' : 'Submit sample files', 'description' => $sample['request_notes'] ?? '', 'status' => 'Ready'],
             'flow_receive' => ['title' => 'Sample prepared', 'description' => 'Awaiting FlowTracker confirmation of physical sample receipt', 'status' => 'Awaiting Main ERP'],
             'flow_decision' => ['title' => 'Waiting for sample decision', 'description' => 'Awaiting sample approval or revision in FlowTracker', 'status' => 'Awaiting Approval'],
             'supplier_revision' => ['title' => 'Revise sample', 'description' => 'FlowTracker requested a new sample version', 'status' => 'Revision required'],
@@ -69,9 +69,30 @@ final class SampleWorkflowService
         if ((int) ($meta['task_id'] ?? 0) !== (int) $task->id) $meta = [];
         return array_merge([
             'kind' => '', 'request_notes' => '', 'supplier_note' => '', 'email_to' => '',
-            'image_name' => '', 'image_document_id' => null, 'received_on' => '', 'receipt_note' => '', 'review_note' => '',
+            'image_name' => '', 'image_document_id' => null, 'email_status' => '', 'email_error' => '', 'received_on' => '', 'receipt_note' => '', 'review_note' => '',
             'revisions' => 0, 'shipping' => null, 'cycle' => 0,
         ], $meta, ['transition_state' => (string) ($meta['state'] ?? ''), 'state' => self::state($task)]);
+    }
+
+    public static function canRetryEmail(array $sample): bool
+    {
+        return ($sample['kind'] ?? '') === 'images'
+            && in_array($sample['state'] ?? '', ['flow_decision', 'approved'], true)
+            && ($sample['email_status'] ?? '') === 'failed'
+            && (int) ($sample['image_document_id'] ?? 0) > 0
+            && (bool) filter_var($sample['email_to'] ?? '', FILTER_VALIDATE_EMAIL);
+    }
+
+    /** Retain the current workflow state and attachment; retry only the email. */
+    public function recordEmailRetry(FlowJob $job, Task $task, User $actor, array $sample, array $result): void
+    {
+        $meta = array_merge($sample, $result, ['task_id' => (int) $task->id]);
+        unset($meta['transition_state']);
+        $job->activities()->create([
+            'user_id' => $actor->id, 'event' => self::EVENT,
+            'description' => $result['email_status'] === 'sent' ? 'Supplier sample email accepted after retry.' : 'Supplier sample email retry failed.',
+            'meta' => $meta,
+        ]);
     }
 
     /** Resolve the submitted attachment from the modal's already-loaded Order documents. */
@@ -123,14 +144,22 @@ final class SampleWorkflowService
             $next['supplier_note'] = $text('supplier_note', 1000);
             if (($before['kind'] ?? '') === 'images') {
                 $recipient = $text('email_to', 255);
-                $must((bool) filter_var($recipient, FILTER_VALIDATE_EMAIL), 'email_to', 'Enter a valid email recipient.');
+                $emailStatus = $payload['email_status'] ?? 'sent';
+                $must(in_array($emailStatus, ['sent', 'failed', 'skipped'], true), 'email_to', 'Invalid email outcome.');
+                $must($emailStatus === 'skipped' || (bool) filter_var($recipient, FILTER_VALIDATE_EMAIL), 'email_to', 'Enter a valid email recipient.');
                 $fileName = $text('image_name', 255);
-                $must($fileName !== '', 'files', 'Choose a sample attachment to send.');
-                $next['email_to'] = $recipient;
+                $must($fileName !== '', 'files', 'Choose a sample attachment.');
+                $next['email_to'] = $emailStatus === 'skipped' ? '' : $recipient;
+                $next['email_status'] = $emailStatus;
+                $next['email_error'] = $emailStatus === 'failed' ? $text('email_error', 500) : '';
                 $next['image_name'] = $fileName;
                 $next['image_document_id'] = (int) ($payload['image_document_id'] ?? 0) ?: null;
                 $nextState = 'flow_decision';
-                $description = 'Supplier recorded sample attachment email to '.$recipient.'.';
+                $description = match ($emailStatus) {
+                    'sent' => 'Supplier submitted sample attachment; email accepted for '.$recipient.'.',
+                    'failed' => 'Supplier submitted sample attachment; email delivery failed.',
+                    default => 'Supplier submitted sample attachment without email.',
+                };
             } else {
                 $nextState = 'flow_receive';
                 $description = 'Supplier confirmed physical sample preparation.';
@@ -160,7 +189,7 @@ final class SampleWorkflowService
                 $next['request_notes'] = $text('sample_instructions', 1200);
                 $next['cycle'] = (int) $before['cycle'] + 1;
                 $nextState = 'supplier_prepare';
-                $description = 'FlowTracker requested '.($kind === 'physical' ? 'a physical sample.' : 'sample files by email.');
+                $description = 'FlowTracker requested '.($kind === 'physical' ? 'a physical sample.' : 'sample files (email optional).');
             } elseif ($decision === 'sample_received') {
                 $date = $text('received_on', 10);
                 $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
@@ -179,6 +208,8 @@ final class SampleWorkflowService
                 $next['shipping'] = null;
                 $next['image_name'] = '';
                 $next['image_document_id'] = null;
+                $next['email_status'] = '';
+                $next['email_error'] = '';
                 $nextState = 'supplier_revision';
                 $description = 'FlowTracker requested sample revision: '.$note;
             } elseif ($decision === 'sample_approved') {

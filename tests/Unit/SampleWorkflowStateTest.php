@@ -35,11 +35,24 @@ final class SampleWorkflowStateTest extends TestCase
         $task = new Task();
         $task->status = 'Sample: Supplier Preparing';
         self::assertSame('Prepare physical sample', SampleWorkflowService::supplierPresentation($task, ['kind' => 'physical'])['title']);
-        self::assertSame('Send sample files by email', SampleWorkflowService::supplierPresentation($task, ['kind' => 'images'])['title']);
+        self::assertSame('Submit sample files', SampleWorkflowService::supplierPresentation($task, ['kind' => 'images'])['title']);
 
         $task->status = 'Sample: Awaiting Shipment';
         self::assertSame('Sample approved', SampleWorkflowService::supplierPresentation($task, ['kind' => 'physical'])['title']);
         self::assertSame('Onward shipment managed in FlowTracker Main ERP', SampleWorkflowService::supplierPresentation($task, ['kind' => 'physical'])['description']);
+    }
+
+    public function test_retry_is_only_available_for_the_current_failed_file_after_supplier_submission(): void
+    {
+        $sample = ['kind' => 'images', 'state' => 'flow_decision', 'email_status' => 'failed',
+            'image_document_id' => 51, 'email_to' => 'buyer@example.com'];
+        self::assertTrue(SampleWorkflowService::canRetryEmail($sample));
+        self::assertTrue(SampleWorkflowService::canRetryEmail(array_replace($sample, ['state' => 'approved'])));
+        foreach ([['email_status' => 'sent'], ['email_status' => 'skipped'], ['kind' => 'physical'],
+            ['state' => 'supplier_revision'], ['state' => 'supplier_prepare'], ['image_document_id' => null],
+            ['email_to' => '']] as $override) {
+            self::assertFalse(SampleWorkflowService::canRetryEmail(array_replace($sample, $override)));
+        }
     }
 
     public function test_sample_review_uses_the_exact_submitted_document_or_legacy_supplier_attachment(): void

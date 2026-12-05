@@ -372,8 +372,8 @@ unset($__errorArgs, $__bag); ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendB
                             <input type="radio" name="sample-kind-<?php echo e($task->id); ?>" value="images" wire:model="orderWorkflowActionPayload.sample_kind">
                             <span class="ft-sample-choice-content">
                                 <span class="ft-prototype-choice-icon" aria-hidden="true">▧</span>
-                                <strong>Sample files · email only</strong>
-                                <small>Supplier sends images, PDFs or Word documents by email. No physical shipment is required.</small>
+                                <strong>Sample files · email optional</strong>
+                                <small>Supplier uploads images, PDFs or Word documents, with optional email delivery. No physical shipment is required.</small>
                             </span>
                         </label>
                     </div>
@@ -431,7 +431,7 @@ Send preparation request <?php echo $__env->renderComponent(); ?>
 <?php unset($__componentOriginala8bb031a483a05f647cb99ed3a469847); ?>
 <?php endif; ?></div>
                 <?php elseif(in_array($sampleState, ['supplier_prepare', 'supplier_revision'], true)): ?>
-                    <p class="ft-prototype-modal-copy"><strong><?php echo e($samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only'); ?></strong></p>
+                    <p class="ft-prototype-modal-copy"><strong><?php echo e($samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email optional'); ?></strong></p>
                     <p class="ft-prototype-modal-copy"><?php echo e($sampleState === 'supplier_revision' ? 'Supplier is preparing the revised sample.' : 'Waiting for the supplier to prepare the sample.'); ?></p>
                     <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['request_notes'])): ?> <p class="ft-prototype-modal-copy">Instructions: <?php echo e($sample['request_notes']); ?></p> <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
                     <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if($sampleState === 'supplier_revision'): ?> <p class="ft-prototype-modal-copy">Revision requested: <?php echo e($sample['review_note'] ?? ''); ?></p> <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
@@ -511,36 +511,35 @@ Confirm sample received <?php echo $__env->renderComponent(); ?>
 <?php unset($__componentOriginala8bb031a483a05f647cb99ed3a469847); ?>
 <?php endif; ?></div>
                 <?php elseif($sampleState === 'flow_decision'): ?>
-                    <p class="ft-prototype-modal-copy"><?php echo e($step === 'sample_revision' ? 'Revision Required · Notify supplier to prepare a new sample version in this same task.' : '2. Inform supplier: approved or revision required. '.($samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample files were recorded by email.')); ?></p>
+                    <p class="ft-prototype-modal-copy"><?php echo e($step === 'sample_revision' ? 'Revision Required · Notify supplier to prepare a new sample version in this same task.' : '2. Inform supplier: approved or revision required. '.($samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample files were submitted through the Supplier Portal.')); ?></p>
+                    <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!$samplePhysical && !empty($sample['email_status'])): ?>
+                        <p class="ft-prototype-modal-copy">Email: <?php echo e(match($sample['email_status']) { 'sent' => 'Accepted', 'failed' => 'Failed', default => 'Skipped' }); ?>. <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['email_error'])): ?> <?php echo e($sample['email_error']); ?> <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?></p>
+                    <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
                     <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!$samplePhysical && ($sample['kind'] ?? '') === 'images'): ?>
                         <?php $reviewImage = \App\Services\Orders\SampleWorkflowService::reviewImage($job, $task, $sample); ?>
                         <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if($reviewImage): ?>
-                            <?php
-                                $sampleMime = (string) $reviewImage->mime_type;
-                                $sampleInline = \App\Support\SampleAttachment::inlineImage($sampleMime);
-                                $samplePdf = $sampleMime === 'application/pdf';
-                            ?>
-                            <section class="ft-prototype-field" aria-label="Submitted sample attachment" <?php \Livewire\Features\SupportCompiledWireKeys\SupportCompiledWireKeys::$currentLoop['key'] = 'sample-review-image-'.e($reviewImage->id).''; ?>wire:key="sample-review-image-<?php echo e($reviewImage->id); ?>">
-                                <span>Submitted sample attachment</span>
-                                <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if($sampleInline): ?>
-                                    <div class="ft-prototype-artwork-canvas">
-                                        <div class="ft-prototype-artwork-canvas-item">
-                                            <img src="<?php echo e(route('documents.open', $reviewImage)); ?>" alt="Submitted sample: <?php echo e($reviewImage->name); ?>">
-                                        </div>
-                                    </div>
-                                <?php else: ?>
-                                    <div class="ft-prototype-artwork-file">
-                                        <span><?php echo e(strtoupper(pathinfo($reviewImage->name, PATHINFO_EXTENSION))); ?></span>
-                                        <strong><?php echo e($reviewImage->name); ?></strong>
-                                    </div>
-                                <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
-                                <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if($sampleInline): ?><div class="ft-sample-details"><dl><dt>File</dt><dd><?php echo e($reviewImage->name); ?></dd></dl></div><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
-                                <div class="ft-prototype-artwork-actions">
-                                    <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if($sampleInline): ?><a href="<?php echo e(route('documents.open', $reviewImage)); ?>" target="_blank" rel="noopener">Open full-size image</a>
-                                    <?php elseif($samplePdf): ?><a href="<?php echo e(route('documents.open', $reviewImage)); ?>" target="_blank" rel="noopener">Open PDF</a><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
-                                    <a href="<?php echo e(route('documents.download', $reviewImage)); ?>"><?php echo e($sampleInline || $samplePdf ? 'Download' : 'Download to review'); ?></a>
-                                </div>
-                            </section>
+                            <?php if (isset($component)) { $__componentOriginal58cf833698f74dde8fd9f0d87b904bdf = $component; } ?>
+<?php if (isset($attributes)) { $__attributesOriginal58cf833698f74dde8fd9f0d87b904bdf = $attributes; } ?>
+<?php $component = Illuminate\View\AnonymousComponent::resolve(['view' => 'components.jobs.order-detail.sample-attachment-review','data' => ['document' => $reviewImage]] + (isset($attributes) && $attributes instanceof Illuminate\View\ComponentAttributeBag ? $attributes->all() : [])); ?>
+<?php $component->withName('jobs.order-detail.sample-attachment-review'); ?>
+<?php if ($component->shouldRender()): ?>
+<?php $__env->startComponent($component->resolveView(), $component->data()); ?>
+<?php if (isset($attributes) && $attributes instanceof Illuminate\View\ComponentAttributeBag): ?>
+<?php $attributes = $attributes->except(\Illuminate\View\AnonymousComponent::ignoredParameterNames()); ?>
+<?php endif; ?>
+<?php $component->withAttributes(['document' => \Illuminate\View\Compilers\BladeCompiler::sanitizeComponentAttribute($reviewImage)]); ?>
+<?php \Livewire\Features\SupportCompiledWireKeys\SupportCompiledWireKeys::processComponentKey($component); ?>
+
+<?php echo $__env->renderComponent(); ?>
+<?php endif; ?>
+<?php if (isset($__attributesOriginal58cf833698f74dde8fd9f0d87b904bdf)): ?>
+<?php $attributes = $__attributesOriginal58cf833698f74dde8fd9f0d87b904bdf; ?>
+<?php unset($__attributesOriginal58cf833698f74dde8fd9f0d87b904bdf); ?>
+<?php endif; ?>
+<?php if (isset($__componentOriginal58cf833698f74dde8fd9f0d87b904bdf)): ?>
+<?php $component = $__componentOriginal58cf833698f74dde8fd9f0d87b904bdf; ?>
+<?php unset($__componentOriginal58cf833698f74dde8fd9f0d87b904bdf); ?>
+<?php endif; ?>
                         <?php else: ?>
                             <p class="ft-prototype-modal-copy">The submitted sample attachment is not available to review.</p>
                         <?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
@@ -714,10 +713,12 @@ Record sample shipment <?php echo $__env->renderComponent(); ?>
                     <p class="ft-prototype-modal-copy">Sample approved · Supplier notified · Production can continue.</p>
                     <div class="ft-sample-details">
                         <dl>
-                            <dt>Sample type</dt><dd><?php echo e($samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only'); ?></dd>
+                            <dt>Sample type</dt><dd><?php echo e($samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email optional'); ?></dd>
                             <dt>Revision count</dt><dd><?php echo e((int) ($sample['revisions'] ?? 0)); ?></dd>
                             <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['received_on'])): ?><dt>Date received</dt><dd><?php echo e($sample['received_on']); ?></dd><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
                             <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['email_to'])): ?><dt>Email recipient</dt><dd><?php echo e($sample['email_to']); ?></dd><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
+                            <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['email_status'])): ?><dt>Email status</dt><dd><?php echo e(match($sample['email_status']) { 'sent' => 'Accepted', 'failed' => 'Failed', default => 'Skipped' }); ?></dd><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
+                            <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['email_error'])): ?><dt>Email error</dt><dd><?php echo e($sample['email_error']); ?></dd><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
                             <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['image_name'])): ?><dt>Sample attachment</dt><dd><?php echo e($sample['image_name']); ?></dd><?php endif; ?><?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if ENDBLOCK]><![endif]--><?php endif; ?>
                             <?php if(\Livewire\Mechanisms\ExtendBlade\ExtendBlade::isRenderingLivewireComponent()): ?><!--[if BLOCK]><![endif]--><?php endif; ?><?php if(!empty($sample['shipping'])): ?>
                                 <dt>Shipment</dt><dd><?php echo e(($sample['shipping']['method'] ?? '') . ' · ' . ($sample['shipping']['carrier'] ?? '')); ?></dd>

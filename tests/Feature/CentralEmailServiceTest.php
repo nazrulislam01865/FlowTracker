@@ -39,7 +39,7 @@ class CentralEmailServiceTest extends TestCase
         );
     }
 
-    public function test_supplier_sample_email_uses_central_delivery_before_advancing_task(): void
+    public function test_supplier_sample_email_uses_central_delivery_without_blocking_sample_submission(): void
     {
         $source = file_get_contents(app_path('Http/Controllers/SupplierBridge/ReceiveSupplierTaskAction.php'));
 
@@ -48,11 +48,10 @@ class CentralEmailServiceTest extends TestCase
         $this->assertStringContainsString('EmailMessage::storageAttachment(', $source);
         $this->assertStringContainsString('ModuleEmailControlService::class)->orderEnabled()', $source);
         $this->assertStringContainsString('catch (EmailDeliveryException', $source);
-        $this->assertStringContainsString("'sample_email_failed'", $source);
-        $this->assertLessThan(
-            strpos($source, '$this->completeSupplierSample('),
-            strpos($source, 'app(EmailService::class)->sendNow('),
-        );
+        $this->assertStringContainsString("'email_status' => 'failed'", $source);
+        $this->assertStringContainsString("'email_status' => 'skipped'", $source);
+        $this->assertStringContainsString('recordEmailRetry(', $source);
+        $this->assertStringContainsString('array_merge($actionPayload, $emailResult)', $source);
     }
 
     public function test_feature_modules_do_not_call_mail_facade_directly(): void

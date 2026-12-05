@@ -340,8 +340,8 @@
                             <input type="radio" name="sample-kind-{{ $task->id }}" value="images" wire:model="orderWorkflowActionPayload.sample_kind">
                             <span class="ft-sample-choice-content">
                                 <span class="ft-prototype-choice-icon" aria-hidden="true">▧</span>
-                                <strong>Sample files · email only</strong>
-                                <small>Supplier sends images, PDFs or Word documents by email. No physical shipment is required.</small>
+                                <strong>Sample files · email optional</strong>
+                                <small>Supplier uploads images, PDFs or Word documents, with optional email delivery. No physical shipment is required.</small>
                             </span>
                         </label>
                     </div>
@@ -352,7 +352,7 @@
                     <p class="ft-prototype-modal-copy">Only the existing sample task is used. Its title, owner, status and action change after each handoff.</p>
                     <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="closeOrderWorkflowAction">Cancel</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_request')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Send preparation request</x-ui.button></div>
                 @elseif(in_array($sampleState, ['supplier_prepare', 'supplier_revision'], true))
-                    <p class="ft-prototype-modal-copy"><strong>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only' }}</strong></p>
+                    <p class="ft-prototype-modal-copy"><strong>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email optional' }}</strong></p>
                     <p class="ft-prototype-modal-copy">{{ $sampleState === 'supplier_revision' ? 'Supplier is preparing the revised sample.' : 'Waiting for the supplier to prepare the sample.' }}</p>
                     @if(!empty($sample['request_notes'])) <p class="ft-prototype-modal-copy">Instructions: {{ $sample['request_notes'] }}</p> @endif
                     @if($sampleState === 'supplier_revision') <p class="ft-prototype-modal-copy">Revision requested: {{ $sample['review_note'] ?? '' }}</p> @endif
@@ -365,36 +365,14 @@
                     <p class="ft-prototype-modal-copy">After receipt, record approval or revision. If approved, Main ERP will record onward shipment.</p>
                     <div class="ft-sample-modal-actions"><x-ui.button variant="secondary" size="sm" wire:click="closeOrderWorkflowAction">Cancel</x-ui.button><x-ui.button variant="primary" size="sm" wire:click="submitOrderWorkflowAction('sample_received')" wire:loading.attr="disabled" wire:target="submitOrderWorkflowAction">Confirm sample received</x-ui.button></div>
                 @elseif($sampleState === 'flow_decision')
-                    <p class="ft-prototype-modal-copy">{{ $step === 'sample_revision' ? 'Revision Required · Notify supplier to prepare a new sample version in this same task.' : '2. Inform supplier: approved or revision required. '.($samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample files were recorded by email.') }}</p>
+                    <p class="ft-prototype-modal-copy">{{ $step === 'sample_revision' ? 'Revision Required · Notify supplier to prepare a new sample version in this same task.' : '2. Inform supplier: approved or revision required. '.($samplePhysical ? 'Physical sample received by FlowTracker.' : 'Sample files were submitted through the Supplier Portal.') }}</p>
+                    @if(!$samplePhysical && !empty($sample['email_status']))
+                        <p class="ft-prototype-modal-copy">Email: {{ match($sample['email_status']) { 'sent' => 'Accepted', 'failed' => 'Failed', default => 'Skipped' } }}. @if(!empty($sample['email_error'])) {{ $sample['email_error'] }} @endif</p>
+                    @endif
                     @if(!$samplePhysical && ($sample['kind'] ?? '') === 'images')
                         @php $reviewImage = \App\Services\Orders\SampleWorkflowService::reviewImage($job, $task, $sample); @endphp
                         @if($reviewImage)
-                            @php
-                                $sampleMime = (string) $reviewImage->mime_type;
-                                $sampleInline = \App\Support\SampleAttachment::inlineImage($sampleMime);
-                                $samplePdf = $sampleMime === 'application/pdf';
-                            @endphp
-                            <section class="ft-prototype-field" aria-label="Submitted sample attachment" wire:key="sample-review-image-{{ $reviewImage->id }}">
-                                <span>Submitted sample attachment</span>
-                                @if($sampleInline)
-                                    <div class="ft-prototype-artwork-canvas">
-                                        <div class="ft-prototype-artwork-canvas-item">
-                                            <img src="{{ route('documents.open', $reviewImage) }}" alt="Submitted sample: {{ $reviewImage->name }}">
-                                        </div>
-                                    </div>
-                                @else
-                                    <div class="ft-prototype-artwork-file">
-                                        <span>{{ strtoupper(pathinfo($reviewImage->name, PATHINFO_EXTENSION)) }}</span>
-                                        <strong>{{ $reviewImage->name }}</strong>
-                                    </div>
-                                @endif
-                                @if($sampleInline)<div class="ft-sample-details"><dl><dt>File</dt><dd>{{ $reviewImage->name }}</dd></dl></div>@endif
-                                <div class="ft-prototype-artwork-actions">
-                                    @if($sampleInline)<a href="{{ route('documents.open', $reviewImage) }}" target="_blank" rel="noopener">Open full-size image</a>
-                                    @elseif($samplePdf)<a href="{{ route('documents.open', $reviewImage) }}" target="_blank" rel="noopener">Open PDF</a>@endif
-                                    <a href="{{ route('documents.download', $reviewImage) }}">{{ $sampleInline || $samplePdf ? 'Download' : 'Download to review' }}</a>
-                                </div>
-                            </section>
+                            <x-jobs.order-detail.sample-attachment-review :document="$reviewImage" />
                         @else
                             <p class="ft-prototype-modal-copy">The submitted sample attachment is not available to review.</p>
                         @endif
@@ -437,10 +415,12 @@
                     <p class="ft-prototype-modal-copy">Sample approved · Supplier notified · Production can continue.</p>
                     <div class="ft-sample-details">
                         <dl>
-                            <dt>Sample type</dt><dd>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email only' }}</dd>
+                            <dt>Sample type</dt><dd>{{ $samplePhysical ? 'Physical sample · shipment required' : 'Sample files · email optional' }}</dd>
                             <dt>Revision count</dt><dd>{{ (int) ($sample['revisions'] ?? 0) }}</dd>
                             @if(!empty($sample['received_on']))<dt>Date received</dt><dd>{{ $sample['received_on'] }}</dd>@endif
                             @if(!empty($sample['email_to']))<dt>Email recipient</dt><dd>{{ $sample['email_to'] }}</dd>@endif
+                            @if(!empty($sample['email_status']))<dt>Email status</dt><dd>{{ match($sample['email_status']) { 'sent' => 'Accepted', 'failed' => 'Failed', default => 'Skipped' } }}</dd>@endif
+                            @if(!empty($sample['email_error']))<dt>Email error</dt><dd>{{ $sample['email_error'] }}</dd>@endif
                             @if(!empty($sample['image_name']))<dt>Sample attachment</dt><dd>{{ $sample['image_name'] }}</dd>@endif
                             @if(!empty($sample['shipping']))
                                 <dt>Shipment</dt><dd>{{ ($sample['shipping']['method'] ?? '') . ' · ' . ($sample['shipping']['carrier'] ?? '') }}</dd>
